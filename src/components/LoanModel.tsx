@@ -132,7 +132,7 @@ function ltv(currentBalance:number, homeValue:number){
 // -----------------------------
 // Main App
 // -----------------------------
-export default function App(){
+export default function LoanModel(){
   const [rows, setRows] = useState<Txn[]>([]);
   const [flipSign, setFlipSign] = useState(false); // if your CSV uses positive=outflow
 
