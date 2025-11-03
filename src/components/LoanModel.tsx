@@ -197,11 +197,16 @@ function ltv(currentBalance:number, homeValue:number){
 // -----------------------------
 // Main App
 // -----------------------------
-export default function LoanModel({ section }: { section?: 'accounts'|'reports'|'loans'|'settings' }){
+type PendingSignCheck = {
+  fileName: string;
+  normal: Txn[];
+  flipped: Txn[];
+};
+
+export default function LoanModel({ section = 'accounts' }: { section?: 'accounts'|'reports'|'loans'|'settings' }){
   const [rows, setRows] = useState<Txn[]>([]);
   const [flipSign, setFlipSign] = useState(false); // if your CSV uses positive=outflow
   const [logs, setLogs] = useState<UploadLog[]>([]);
-  const [accountLabel, setAccountLabel] = useState("");
   const [showHelp, setShowHelp] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [sankeyStartMonth, setSankeyStartMonth] = useState<string>("");
@@ -215,6 +220,7 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
   const [drill, setDrill] = useState<{title:string, rows:Array<{label:string, amount:number}>}|null>(null);
   const [cashFlowTab, setCashFlowTab] = useState<'three'|'combo'>('three');
   const [appTab, setAppTab] = useState<'analyze'|'settings'>('analyze');
+  const [pendingSignChecks, setPendingSignChecks] = useState<PendingSignCheck[]>([]);
 
   // Persist/load preferences
   React.useEffect(() => {
@@ -270,6 +276,21 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
       setSpendRules(prev => ({ ...prev, [category]: Array.from(new Set([...(prev[category]||[]), kw])) }));
     }
   }
+
+  function processParsedTransactions(fileName: string, txNormal: Txn[], sourceName: string) {
+    if (!txNormal.length) {
+      addLog(`No transactions recognized in ${fileName} [source: ${sourceName}]. See CSV Format Help below.`, 'warn');
+      return;
+    }
+    if (detectPositiveOutflow(txNormal)) {
+      const flipped = txNormal.map(t => ({ ...t, amount: -t.amount }));
+      addLog(`Detected positive=outflow pattern in ${fileName}. Please confirm.`);
+      enqueueSignCheck({ fileName, normal: txNormal, flipped });
+      return;
+    }
+    setRows(curr => [...curr, ...txNormal]);
+    addLog(`Accepted ${txNormal.length} transactions from ${fileName} [source: ${sourceName}].`);
+  }
   function removeRule(category: string, keyword: string, isIncome=false){
     if (isIncome){
       setIncomeRules(prev => ({ ...prev, [category]: (prev[category]||[]).filter(k => k !== keyword) }));
@@ -303,6 +324,37 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
       } catch {}
     };
     reader.readAsText(file);
+  }
+
+  const currentPendingSignCheck = pendingSignChecks.length ? pendingSignChecks[0] : null;
+
+  function detectPositiveOutflow(samples: Txn[]): boolean {
+    const amounts = samples.map(t => t.amount).filter(a => Math.abs(a) > 0.0001);
+    if (amounts.length < 6) return false;
+    const positives = amounts.filter(a => a > 0);
+    const negatives = amounts.filter(a => a < 0);
+    if (!positives.length || !negatives.length) return false;
+    const positiveShare = positives.length / amounts.length;
+    const totalPos = positives.reduce((sum, val) => sum + val, 0);
+    const totalNegAbs = negatives.reduce((sum, val) => sum + Math.abs(val), 0);
+    return positiveShare >= 0.65 && totalPos > totalNegAbs * 0.8;
+  }
+
+  function enqueueSignCheck(entry: PendingSignCheck) {
+    setPendingSignChecks(prev => [...prev, entry]);
+  }
+
+  function handleSignDecision(applyFlip: boolean) {
+    setPendingSignChecks(prev => {
+      if (!prev.length) return prev;
+      const [current, ...rest] = prev;
+      const chosen = applyFlip ? current.flipped : current.normal;
+      if (chosen.length) {
+        setRows(rows => [...rows, ...chosen]);
+      }
+      addLog(`${applyFlip ? 'Applied' : 'Skipped'} positive=outflow flip for ${current.fileName}. Added ${chosen.length} transaction(s).`);
+      return rest;
+    });
   }
 
   const overrideKey = (t: Txn) => {
@@ -342,7 +394,7 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
 
   function parseFile(f:File){
     const defaultSource = f.name.replace(/\.[^.]+$/, '');
-    const sourceName = (accountLabel || defaultSource).trim();
+    const sourceName = defaultSource.trim() || 'Upload';
     addLog(`Selected file: ${f.name} (${(f as any).size ?? '?'} bytes) [source: ${sourceName}]`);
     const ext = f.name.split('.').pop()?.toLowerCase();
     if (ext === 'csv'){
@@ -354,13 +406,11 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
           const rawRows = (res.data as any[]) || [];
           addLog(`CSV parsed: ${rawRows.length} rows. Normalizing…`);
           const tx = normalizeRecords(rawRows, sourceName);
-          setRows(curr => [...curr, ...tx]);
-          addLog(`Accepted ${tx.length} transactions from ${f.name} [source: ${sourceName}].`);
           if ((res as any).errors?.length){
             const first = (res as any).errors[0];
-            addLog(`Parser reported ${ (res as any).errors.length } issue(s). Example: ${first?.message ?? first}`, 'warn');
+            addLog(`Parser reported ${(res as any).errors.length} issue(s). Example: ${first?.message ?? first}`, 'warn');
           }
-          if (tx.length === 0) addLog('No transactions recognized. See CSV Format Help below.', 'warn');
+          processParsedTransactions(f.name, tx, sourceName);
         },
         error: (err) => {
           addLog(`CSV parse error: ${err?.message || String(err)}`, 'error');
@@ -376,9 +426,7 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
         const json = XLSX.utils.sheet_to_json(sheet, {defval: ""});
         addLog(`Extracted ${json.length} rows from sheet. Normalizing…`);
         const tx = normalizeRecords(json as any[], sourceName);
-        setRows(curr => [...curr, ...tx]);
-        addLog(`Accepted ${tx.length} transactions from ${f.name} [source: ${sourceName}].`);
-        if (tx.length === 0) addLog('No transactions recognized. See CSV Format Help below.', 'warn');
+        processParsedTransactions(f.name, tx, sourceName);
       };
       reader.onerror = () => addLog('Failed to read Excel file.', 'error');
       reader.readAsBinaryString(f);
@@ -942,14 +990,7 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
           <div className="text-sm text-slate-500">Upload transactions → categorize → model loan affordability</div>
         </header>
 
-        <div className="flex justify-end">
-          <div className="inline-flex rounded-md border">
-            <button className={`px-3 py-1 text-sm ${appTab==='analyze' ? 'bg-slate-200' : ''}`} onClick={()=> setAppTab('analyze')}>Analyze</button>
-            <button className={`px-3 py-1 text-sm ${appTab==='settings' ? 'bg-slate-200' : ''}`} onClick={()=> setAppTab('settings')}>Settings</button>
-          </div>
-        </div>
-
-        {appTab === 'settings' && section === 'settings' && (
+        {section === 'settings' && (
           <>
           <Card className="shadow-sm">
             <CardContent className="p-4 md:p-6 space-y-3">
@@ -1349,6 +1390,7 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
           </Card>
           )}
         </div>
+        )}
 
 {/* Monthly income vs outflow */}
         {section === 'reports' && (
@@ -1370,6 +1412,7 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
             </div>
           </CardContent>
         </Card>
+        )}
 
 {/* Category pie */}
         {section === 'reports' && (
@@ -1392,6 +1435,7 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
             </div>
           </CardContent>
         </Card>
+        )}
 
 {/* Cash Flow Sankey */}
         {section === 'reports' && (
@@ -1524,7 +1568,30 @@ export default function LoanModel({ section }: { section?: 'accounts'|'reports'|
           </CardContent>
         </Card>
         )}
-        )}
+
+        {currentPendingSignCheck && (
+          <div className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4" role="dialog" aria-modal="true">
+            <div className="w-[min(90vw,520px)] max-w-xl rounded-md bg-white shadow-lg">
+              <div className="flex items-center justify-between border-b px-4 py-3">
+                <div className="font-medium">Confirm Sign Convention</div>
+                <button className="rounded p-1 text-slate-600 hover:bg-slate-100" aria-label="Close" onClick={()=> handleSignDecision(false)}>
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="space-y-3 px-4 py-4 text-sm text-slate-700">
+                <p>
+                  The file <strong>{currentPendingSignCheck.fileName}</strong> appears to record expenses as positive values.
+                </p>
+                <p>
+                  Flip the sign of all transactions from this file so expenses become negative (standard convention)?
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2 border-t px-4 py-3">
+                <Button variant="outline" onClick={()=> handleSignDecision(false)}>Keep as-is</Button>
+                <Button onClick={()=> handleSignDecision(true)}>Flip amounts</Button>
+              </div>
+            </div>
+          </div>
         )}
 
         {/* Drilldown Modal */}
